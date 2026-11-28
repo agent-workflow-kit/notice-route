@@ -667,23 +667,6 @@ def test_a_run_takes_at_most_one_hundred_rows(rig: Rig, make_hook: MakeHook) -> 
     assert len(h.runs()) == 1 + 100 + 6
 
 
-def test_a_late_start_that_cannot_read_the_database_reports_nothing_started() -> None:
-    from concurrent.futures import Future
-    from typing import cast
-
-    from notice_route import flush as fl
-    from notice_route.outbox import Row
-    from notice_route.store import StoreError
-    from notice_route.validate import Hook
-
-    class Broken:
-        def write(self) -> Any:
-            raise StoreError("busy")
-
-    pending = fl._Pending(Row(1, "chat", "k.0", "{}"), Hook("/bin/a", 30.0, False), Future())
-    assert fl._start_late(cast(Any, None), cast(Any, Broken()), pending) == fl._GONE
-
-
 def test_hook_keys_tell_equal_commands_apart_and_skip_async_entries() -> None:
     from notice_route.outbox import hook_keys
     from notice_route.validate import Hook

@@ -355,11 +355,8 @@ def run_flush(
         for destination, word in planned.ended:
             hook_records.append((destination, "sync", "gave_up"))
             gave_up.append(word)
-        late: list[_Pending] = []  # a signal came first: started detached instead
         for pending, attempt in attempts:
-            if attempt.not_started:
-                late.append(pending)
-            elif attempt.ran:
+            if attempt.ran:  # a row a signal kept from starting is left as it was (C-64)
                 destination = pending.row.destination
                 hook_records.append((destination, "sync", attempt.word or "ok"))
                 if attempt.word is not None:
@@ -385,13 +382,6 @@ def run_flush(
             hook_records.append((job.destination, "async", failed or "started"))
             if failed is not None:
                 hook_failures.append(failed)
-        for pending in late:  # logged as mode sync; the row is deleted once it is started
-            failed = _start_late(run, store, pending)
-            if failed == _GONE:
-                continue
-            hook_records.append((pending.row.destination, "sync", failed or "started"))
-            if failed is not None:
-                hook_failures.append(failed)
         for destination, mode, word in hook_records:
             run.log_hook(destination, mode, word)
     for word in dict.fromkeys(gave_up):
@@ -410,7 +400,7 @@ class _Attempt:
     """What one worker did with one outbox row."""
 
     ran: bool = False
-    not_started: bool = False  # a signal came first
+    not_started: bool = False  # a signal came first: the row is not touched (C-64)
     word: str | None = None  # the failure word of a run that failed
     gave_up: bool = False  # that run was the last one
 
@@ -460,8 +450,9 @@ def _run_outbox(run: _Run, store: Store, hook_pool: ThreadPoolExecutor) -> _Plan
 
 def _outbox_attempt(run: _Run, row: outbox.Row, hook: Hook) -> _Attempt:
     """One attempt: claim the row, run the hook, then delete the row or schedule the next
-    attempt. Not started once a signal was trapped (a hook already running is like a call in
-    progress and finishes within its timeout)."""
+    attempt. Once a signal was trapped nothing is started and the row is not touched, so a later
+    flush runs it (at least once, design C-64); a hook already running is like a call in progress
+    and finishes within its timeout."""
     if run.trap.received is not None:
         return _Attempt(not_started=True)
     token = run.gateway.new_token()
@@ -499,37 +490,6 @@ def _attempt_of(future: Future[_Attempt]) -> _Attempt:
         return future.result()
     except Exception:  # a worker never changes the result
         return _Attempt(ran=True, word="lost")
-
-
-_GONE = "gone"  # the row was not there or not ours: nothing was started
-
-
-def _start_late(run: _Run, store: Store, pending: _Pending) -> str | None:
-    """A synchronous hook that a signal kept from starting: started detached once (as in 1.0),
-    and its row deleted when that worked. ``None`` when started, ``_GONE`` when there was nothing to
-    start (also when the database could not be read: the row stays), else a failure word."""
-    payload = None
-    try:
-        with store.write() as conn:
-            found = conn.execute(
-                "SELECT payload FROM hook_outbox WHERE id = ?", (pending.row.id,)
-            ).fetchone()
-            if found is not None:
-                payload = stored_payload(run.config, pending.row.destination, found[0])
-                if payload is None:
-                    outbox.delete(conn, pending.row.id)
-    except StoreError:
-        return _GONE  # nothing was tried: no record, and the row stays for the next run
-    if payload is None:
-        return _GONE
-    failed = start_detached(run.gateway, pending.hook, payload)
-    if failed is None:
-        try:
-            with store.write() as conn:
-                outbox.delete(conn, pending.row.id)
-        except StoreError:
-            pass  # the row stays and is run again: at least once
-    return failed
 
 
 @dataclass
