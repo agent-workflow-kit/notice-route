@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "notice-route/cli/destination-enable.json",
   "title": "destination enable --json output",
-  "description": "Exit 0 (ok: the override was deleted, or with dry_run would be) or 22 (no_op). config_enabled, override and enabled are the state after the change (for a dry run, the state a real run would leave); all are null for unconfigured and disabled (the router has no destinations or is disabled). enable never enables a destination that the config disables (reason config_disabled).",
+  "description": "Exit 0 (ok: the override was deleted, or with dry_run would be) or 22 (no_op). config_enabled, override and enabled are the state after the change (for a dry run, the state a real run would leave); all are null for unconfigured and disabled (the router has no destinations or is disabled), and config_enabled and enabled are null, with outcome ok, when an orphan override (a row of a name no longer in the config) was cleared. enable never enables a destination that the config disables (reason config_disabled).",
   "type": "object",
   "properties": {
     "outcome": {
@@ -83,10 +83,16 @@
             "type": "null"
           },
           "config_enabled": {
-            "const": true
+            "enum": [
+              true,
+              null
+            ]
           },
           "enabled": {
-            "const": true
+            "enum": [
+              true,
+              null
+            ]
           },
           "override": {
             "type": "null"
