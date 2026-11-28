@@ -1,0 +1,10 @@
+{
+  "outcome": "ok",
+  "dry_run": false,
+  "destination": "gone",
+  "action": "enabled",
+  "reason": null,
+  "config_enabled": null,
+  "override": null,
+  "enabled": null
+}

@@ -313,7 +313,9 @@ def test_a_call_that_ran_past_its_deadline_is_killed_and_failed(rig: Rig) -> Non
 
 
 def test_a_call_that_ignores_term_is_still_killed(rig: Rig) -> None:
-    rig.clock = RigClock(rate=60.0)
+    # the real deadline is 11s / rate; at 5.0 that leaves the stub time to install its TERM
+    # handler under load (at 60.0 it was about 183 ms)
+    rig.clock = RigClock(rate=5.0)
     n = rig.notifier(hang=True, signals={"TERM": "ignore"}, max_seconds=60)
     rig.configure({"d": {"notifier": n, "timeout": 1}})
     code, doc = probe(rig)

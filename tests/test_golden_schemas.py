@@ -41,3 +41,15 @@ def test_golden_file_matches_its_schema(path: Path) -> None:
 
 def test_the_golden_check_can_fail() -> None:
     assert schema_errors({"not": "a send document"}, "send.json") != []
+
+
+@pytest.mark.parametrize("field", ["config_enabled", "enabled"])
+def test_enable_ok_document_couples_config_enabled_and_enabled(field: str) -> None:
+    ok = {
+        "outcome": "ok", "dry_run": False, "destination": "gone", "action": "enabled",
+        "reason": None, "config_enabled": None, "override": None, "enabled": None,
+    }  # fmt: skip
+    assert schema_errors(ok, "destination-enable.json") == []
+    both = {**ok, "config_enabled": True, "enabled": True}
+    assert schema_errors(both, "destination-enable.json") == []
+    assert schema_errors({**ok, field: True}, "destination-enable.json") != []

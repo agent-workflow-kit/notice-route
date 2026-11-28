@@ -25,6 +25,7 @@ import re
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from urllib.parse import quote
 
 from . import log as logmod
 from . import overrides
@@ -500,6 +501,8 @@ def run_set(
         return noop("unconfigured")
     dest = config.destinations.get(name)
     if dest is None:
+        if action == "enable":
+            return _enable_orphan(gateway, config, name, dry_run, actor, decision_id, started)
         raise UsageError("destination")
     write = not dry_run and dest.enabled and (action == "disable" or _database_exists(gateway))
     if not write:
@@ -520,6 +523,81 @@ def run_set(
     result = SetResult(EXIT_OK if done else EXIT_NOOP, doc)
     if done and config.log:
         _log_override(gateway, result, name, after, actor, decision_id, started)
+    return result
+
+
+def _has_override(gateway: Gateway, name: str) -> bool:
+    """A read-only look for an override row of ``name``; creates and migrates nothing. A file
+    older than this build still has the override table from schema version 2 on, so it is read
+    as it is; only a version 1 file (no table) has no row."""
+    try:
+        store = open_readonly(gateway)
+    except StoreError as exc:
+        if exc.reason == "older":
+            return _has_override_unmigrated(gateway, name)
+        raise
+    if store is None:
+        return False
+    with store:
+        store.conn.text_factory = _utf8_replace
+        return overrides.get(store.conn, name) is not None
+
+
+def _has_override_unmigrated(gateway: Gateway, name: str) -> bool:
+    """The look of :func:`_has_override` at a database that is older than this build: a plain
+    ``mode=ro`` connection, no migration, nothing created."""
+    try:
+        files = gateway.prepare_state_db(create=False)
+    except (OSError, ValueError):
+        raise StoreError("unsafe") from None
+    if files is None:
+        return False
+    uri = "file:" + quote(files.path, safe="/") + "?mode=ro"
+    if not files.wal_present:
+        uri += "&immutable=1"  # SQLite would otherwise create -wal and -shm
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0, isolation_level=None)
+    except sqlite3.Error:
+        raise StoreError("internal") from None
+    try:
+        conn.text_factory = _utf8_replace
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+            return False
+        row = conn.execute(
+            "SELECT 1 FROM destination_overrides WHERE destination = ?", (name,)
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        raise StoreError("internal") from None
+    finally:
+        conn.close()
+
+
+def _enable_orphan(
+    gateway: Gateway,
+    config: Config,
+    name: str,
+    dry_run: bool,
+    actor: str,
+    decision_id: str | None,
+    started: float,
+) -> SetResult:
+    """``destination enable`` of a name that the config no longer has (design C-64): clears its
+    override row. With no such row the name is a usage error, as any unknown name is, and so is a
+    row that another process cleared between the look and the write."""
+    if not _has_override(gateway, name):
+        raise UsageError("destination")
+    if not dry_run:
+        if not _database_exists(gateway):  # vanished since the look: open_store would create it
+            raise UsageError("destination")
+        with open_store(gateway) as store, store.write() as conn:
+            cleared = overrides.clear(conn, name)
+        if not cleared:  # another process cleared it between the look and the write
+            raise UsageError("destination")
+    doc = _set_document("enable", name, dry_run, "ok", "enabled", None, None, None)
+    result = SetResult(EXIT_OK, doc)
+    if not dry_run and config.log:
+        _log_override(gateway, result, name, None, actor, decision_id, started)
     return result
 
 
