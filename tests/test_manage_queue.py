@@ -377,6 +377,17 @@ def test_drop_text_form(rig: Rig) -> None:
     assert rig.run("queue", "drop", "2", "--quiet")[:2] == (0, "")
 
 
+def test_drop_keeps_its_warning_under_quiet(rig: Rig, tmp_path: Any) -> None:
+    one(rig)
+    seed(rig)
+    target = tmp_path / "elsewhere"
+    target.write_text("")
+    (rig.state / "log.jsonl").symlink_to(target)
+    code, out, err = rig.run("queue", "drop", "1", "--quiet")
+    assert (code, out) == (0, "")
+    assert err == "notice-route: warning: the log could not be written\n"
+
+
 def test_drop_refuses_a_live_claim_and_changes_nothing(rig: Rig) -> None:
     one(rig)
     seed(rig, claim="tok-live", claim_expires=LIVE)

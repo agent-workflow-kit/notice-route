@@ -97,7 +97,29 @@
           "override": {
             "type": "null"
           }
-        }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "config_enabled": {
+                "const": true
+              },
+              "enabled": {
+                "const": true
+              }
+            }
+          },
+          {
+            "properties": {
+              "config_enabled": {
+                "type": "null"
+              },
+              "enabled": {
+                "type": "null"
+              }
+            }
+          }
+        ]
       },
       "else": {
         "properties": {

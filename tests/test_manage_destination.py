@@ -13,7 +13,7 @@ import pytest
 
 from notice_route.schema import SCHEMA_VERSION
 from tests.flush_support import checked_log, dest, flush, seed
-from tests.manage_support import golden, make_v1_database, run_json, write
+from tests.manage_support import golden, make_v1_database, make_v3_database, run_json, write
 from tests.send_support import NOW, Rig, log_errors
 from tests.test_cli_rules_validate import schema_errors
 
@@ -380,6 +380,61 @@ def test_enable_of_an_unknown_name_on_an_older_database_is_usage_and_migrates_no
     code, doc, _ = toggle(rig, "enable", "gone")
     assert code == 2 and doc["error"]["code"] == "usage"
     assert rig.query("PRAGMA user_version") == [(1,)]
+
+
+def test_an_orphan_override_on_a_v3_database_is_cleared_and_migrates(rig: Rig) -> None:
+    trio(rig)
+    make_v3_database(rig)
+    write(rig, GONE)
+    code, doc, err = toggle(rig, "enable", "gone")
+    assert (code, err) == (0, "") and doc["outcome"] == "ok"
+    assert overrides(rig) == []
+    assert rig.query("PRAGMA user_version") == [(SCHEMA_VERSION,)]
+
+
+def test_enable_of_an_unknown_name_on_a_v3_database_is_usage_and_changes_nothing(
+    rig: Rig,
+) -> None:
+    trio(rig)
+    make_v3_database(rig)
+    before = (rig.state / "state.db").read_bytes()
+    code, doc, _ = toggle(rig, "enable", "gone")
+    assert code == 2 and doc["error"]["code"] == "usage"
+    assert rig.query("PRAGMA user_version") == [(3,)]
+    assert (rig.state / "state.db").read_bytes() == before
+
+
+def test_a_database_that_vanishes_after_the_look_is_not_created(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from notice_route import manage
+
+    trio(rig)
+    orphan(rig)
+    real = manage._has_override
+
+    def look_then_vanish(gateway: Any, name: str) -> bool:
+        found = real(gateway, name)
+        for suffix in ("", "-wal", "-shm"):
+            (rig.state / f"state.db{suffix}").unlink(missing_ok=True)
+        return found
+
+    monkeypatch.setattr(manage, "_has_override", look_then_vanish)
+    code, doc, _ = toggle(rig, "enable", "gone", env=None)
+    assert code == 2 and doc["error"]["code"] == "usage"
+    assert not (rig.state / "state.db").exists()
+
+
+def test_enable_keeps_its_warning_under_quiet(rig: Rig, tmp_path: Any) -> None:
+    trio(rig)
+    assert toggle(rig, "disable", "chat")[0] == 0
+    target = tmp_path / "elsewhere"
+    target.write_text("")
+    (rig.state / "log.jsonl").unlink()  # the disable above wrote it
+    (rig.state / "log.jsonl").symlink_to(target)
+    code, out, err = rig.run("destination", "enable", "chat", "--quiet")
+    assert (code, out) == (0, "")
+    assert err == "notice-route: warning: the log could not be written\n"
 
 
 # --- the override is honored ---------------------------------------------------------------------
