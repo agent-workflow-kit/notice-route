@@ -342,7 +342,9 @@ def load_config(gateway: Gateway, config_path: str | None = None) -> LoadedConfi
     try:
         # A symlink is followed and its target checked on the descriptor; the directory of a
         # path the user named with --config is not checked, only the file in it.
-        dirh = gateway.open_config_dir(directory, follow_symlink=True, check_owner_mode=not explicit)
+        dirh = gateway.open_config_dir(
+            directory, follow_symlink=True, check_owner_mode=not explicit
+        )
     except UnsafePathError:
         dirh, failure = None, ConfigError("config_unsafe", ".")
     except (OSError, ValueError):
