@@ -261,7 +261,9 @@ def test_the_flag_takes_no_value(rig: Rig) -> None:
     assert code == 2 and error_doc(out)["code"] == "usage"
 
 
-def test_the_flag_is_in_the_send_and_test_help_only(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_flag_is_in_the_send_and_test_help_only(
+    rig: Rig, capsys: pytest.CaptureFixture[str]
+) -> None:
     from notice_route.cli import main
 
     with pytest.raises(SystemExit):
