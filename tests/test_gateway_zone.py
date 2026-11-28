@@ -170,3 +170,27 @@ def test_a_read_error_is_one_zone_error_and_closes_the_descriptor(
         Gateway(tz_dirs=(str(zones),)).load_zone("Z")
     assert info.value.__cause__ is None
     assert opened[0].closed
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["right/UTC", "Right/UTC", "RIGHT/Europe/London", "rIgHt/America/New_York"],
+)
+def test_right_zones_are_refused_whatever_the_case_even_when_the_file_exists(
+    zones: Path, key: str
+) -> None:
+    for sub in ("right", "Right", "RIGHT", "rIgHt"):
+        for leaf in ("UTC", "b", "Europe/London", "America/New_York"):
+            target = zones / sub / leaf
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(_utc_bytes())
+    with pytest.raises(ZoneError):
+        Gateway(tz_dirs=(str(zones),)).load_zone(key)
+
+
+@pytest.mark.parametrize("key", ["posix/UTC", "rights/UTC", "Area/right", "righty"])
+def test_names_that_only_look_like_right_zones_still_load(zones: Path, key: str) -> None:
+    target = zones / key
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(_utc_bytes())
+    assert Gateway(tz_dirs=(str(zones),)).load_zone(key).key == key
