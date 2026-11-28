@@ -500,6 +500,8 @@ def run_set(
         return noop("unconfigured")
     dest = config.destinations.get(name)
     if dest is None:
+        if action == "enable":
+            return _enable_orphan(gateway, config, name, dry_run, actor, decision_id, started)
         raise UsageError("destination")
     write = not dry_run and dest.enabled and (action == "disable" or _database_exists(gateway))
     if not write:
@@ -520,6 +522,47 @@ def run_set(
     result = SetResult(EXIT_OK if done else EXIT_NOOP, doc)
     if done and config.log:
         _log_override(gateway, result, name, after, actor, decision_id, started)
+    return result
+
+
+def _has_override(gateway: Gateway, name: str) -> bool:
+    """A read-only look for an override row of ``name``; creates and migrates nothing. A file
+    older than the override table (schema version 1) has no row."""
+    try:
+        store = open_readonly(gateway)
+    except StoreError as exc:
+        if exc.reason == "older":
+            return False
+        raise
+    if store is None:
+        return False
+    with store:
+        store.conn.text_factory = _utf8_replace
+        return overrides.get(store.conn, name) is not None
+
+
+def _enable_orphan(
+    gateway: Gateway,
+    config: Config,
+    name: str,
+    dry_run: bool,
+    actor: str,
+    decision_id: str | None,
+    started: float,
+) -> SetResult:
+    """``destination enable`` of a name that the config no longer has (design C-64): clears its
+    override row. With no such row the name is a usage error, as any unknown name is."""
+    if not _has_override(gateway, name):
+        raise UsageError("destination")
+    if not dry_run:
+        with open_store(gateway) as store, store.write() as conn:
+            cleared = overrides.clear(conn, name)
+        if not cleared:  # another process cleared it between the look and the write
+            raise UsageError("destination")
+    doc = _set_document("enable", name, dry_run, "ok", "enabled", None, None, None)
+    result = SetResult(EXIT_OK, doc)
+    if not dry_run and config.log:
+        _log_override(gateway, result, name, None, actor, decision_id, started)
     return result
 
 

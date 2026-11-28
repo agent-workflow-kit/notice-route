@@ -224,7 +224,6 @@ def test_send_dry_run_with_the_flag_still_exits_1_and_20(rig: Rig, home: Path) -
         ["rules"],
         ["validate"],
         ["validate", "--probe"],
-        ["test", "--message", "x"],
         ["flush"],
         ["flush", "--dry-run"],
         ["history"],
@@ -262,13 +261,16 @@ def test_the_flag_takes_no_value(rig: Rig) -> None:
     assert code == 2 and error_doc(out)["code"] == "usage"
 
 
-def test_the_flag_is_in_the_send_help_only(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_flag_is_in_the_send_and_test_help_only(rig: Rig, capsys: pytest.CaptureFixture[str]) -> None:
     from notice_route.cli import main
 
     with pytest.raises(SystemExit):
         main(["send", "--help"])
     assert FLAG in capsys.readouterr().out
-    for command in ("rules", "test", "flush", "history", "prune"):
+    with pytest.raises(SystemExit):
+        main(["test", "--help"])
+    assert FLAG in capsys.readouterr().out
+    for command in ("rules", "flush", "history", "prune"):
         with pytest.raises(SystemExit):
             main([command, "--help"])
         assert FLAG not in capsys.readouterr().out
@@ -316,9 +318,7 @@ def test_the_published_send_schema_is_unchanged() -> None:
 
 
 @pytest.mark.parametrize("argv", [["test", "--message", "x"], ["flush"]])
-def test_other_commands_still_exit_22_on_a_no_op_without_the_flag(
-    rig: Rig, argv: list[str]
-) -> None:
+def test_commands_still_exit_22_on_a_no_op_without_the_flag(rig: Rig, argv: list[str]) -> None:
     _all_disabled(rig)
     code, _, _ = rig.run(*argv, "--json")
     assert code == 22
@@ -354,3 +354,54 @@ def test_send_dry_run_text_mode_is_identical_with_the_flag(rig: Rig, name: str) 
     code, out, err = rig.run(*argv)
     code2, out2, err2 = rig.run(*argv, FLAG)
     assert (code, code2) == (22, 0) and same(out2) == same(out) and err2 == err
+
+
+# --- test takes the flag as send --dry-run does (#91) --------------------------------------------
+
+TEST = ("test", "--message", "hi", "--source", "s")
+
+
+@pytest.mark.parametrize("name", list(NOOPS))
+def test_test_exits_22_without_the_flag_and_0_with_it(rig: Rig, name: str) -> None:
+    setup, reason = NOOPS[name]
+    setup(rig)
+    code, out, _ = rig.run(*TEST, "--json")
+    assert code == 22 and json.loads(out)["reason"] == reason
+    code, out2, _ = rig.run(*TEST, "--json", FLAG)
+    doc = json.loads(out2)
+    assert (
+        code == 0
+        and doc["reason"] == reason
+        and doc["destinations"] == json.loads(out)["destinations"]
+    )
+    assert schema_errors(doc, "test.json") == [], doc
+
+
+@pytest.mark.parametrize("name", list(NOOPS))
+def test_test_with_the_flag_matches_send_dry_run_with_it(rig: Rig, name: str) -> None:
+    NOOPS[name][0](rig)
+    a = rig.run(*TEST, "--json", FLAG)
+    b = rig.run("send", "--dry-run", "--message", "hi", "--source", "s", "--json", FLAG)
+    assert a[0] == b[0] == 0 and same(a[1]) == same(b[1]) and a[2] == b[2]
+
+
+@pytest.mark.parametrize("name", list(NOOPS))
+def test_test_flag_changes_neither_stdout_nor_stderr(rig: Rig, name: str) -> None:
+    NOOPS[name][0](rig)
+    code, out, err = rig.run(*TEST)
+    code2, out2, err2 = rig.run(*TEST, FLAG)
+    assert (code, code2) == (22, 0) and same(out2) == same(out) and err2 == err
+
+
+def test_test_with_the_flag_keeps_exit_0_for_a_match_and_the_errors(rig: Rig) -> None:
+    rig.configure({"chat": {"notifier": rig.notifier()}})
+    assert rig.run(*TEST, FLAG)[0] == 0
+    code, out, _ = rig.run("test", FLAG, "--json", "--stdin-json", stdin=b"nope")
+    assert code == 20 and error_doc(out)["code"] == "refused"
+
+
+def test_test_flag_abbreviation_and_value_are_refused(rig: Rig) -> None:
+    _no_rule(rig)
+    for bad in ("--exit-zero", f"{FLAG}=1"):
+        code, out, _ = rig.run(*TEST, "--json", bad)
+        assert code == 2 and error_doc(out)["code"] == "usage"
