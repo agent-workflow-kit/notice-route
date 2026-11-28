@@ -87,7 +87,7 @@ A destination name is `[a-z0-9][a-z0-9_-]{0,31}`. At most 32 destinations. `gene
 
 | Key | Type | Meaning |
 |---|---|---|
-| `timezone` | IANA name | Required. 1 to 64 characters matching `[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}`; no default and no reading of the system zone. Loaded only from the system database (`/usr/share/zoneinfo` and the platform's usual paths; `PYTHONTZPATH` is ignored); `localtime`, `posixrules`, `Factory`, any name whose first segment is `right` (any case: `right/*` zones count leap seconds, so they are about 27 seconds off) and any name that fails to load (any exception) are `config_invalid`. |
+| `timezone` | IANA name | Required. 1 to 64 characters matching `[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}`; no default and no reading of the system zone. Loaded only from the system database (`/usr/share/zoneinfo` and the platform's usual paths; `PYTHONTZPATH` is ignored); `localtime`, `posixrules`, `Factory`, any name whose first segment is `right` (any case: `right/*` zones count leap seconds, so they are about 27 seconds off), a zone file that counts leap seconds whatever its name (an alias or a link into `right/`) and any name that fails to load (any exception) are `config_invalid`. |
 | `days` | list of `mon` to `sun` | Default every day. The days on which the window starts. |
 | `start`, `end` | `HH:MM` | Required, 24-hour local time, minutes only. `end` earlier than `start` means the window ends the next day; `end` equal to `start` is `config_invalid`. |
 

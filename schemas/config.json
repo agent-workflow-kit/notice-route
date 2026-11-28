@@ -275,7 +275,7 @@
             "minLength": 1,
             "maxLength": 64,
             "pattern": "^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,2}(?![\\s\\S])",
-            "description": "Required IANA zone name; no default and no reading of the system zone. Loaded only from the system database; localtime, posixrules, Factory and any name that fails to load are config_invalid."
+            "description": "Required IANA zone name; no default and no reading of the system zone. Loaded only from the system database; localtime, posixrules, Factory, any name whose first segment is right (any case: those zones count leap seconds), a zone file that counts leap seconds whatever its name, and any name that fails to load are config_invalid."
           },
           "days": {
             "type": "array",

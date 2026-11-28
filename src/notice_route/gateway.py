@@ -25,6 +25,7 @@ import selectors
 import signal
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -90,6 +91,24 @@ SYSTEM_TZ_DIRS = (
 _ZONE_KEY = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,2}")
 _ZONE_REFUSED = frozenset({"localtime", "posixrules", "factory"})
 _ZONE_MAX_BYTES = 256 * 1024
+
+
+def _counts_leap_seconds(data: bytes) -> bool:
+    """True when a TZif file (either header of a version 2+ file) has a nonzero leap-second
+    count. Short or malformed data is False: the parser then refuses it."""
+    if data[:4] != b"TZif" or len(data) < 44:
+        return False
+    isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt = struct.unpack(">6l", data[20:44])
+    if leapcnt != 0:
+        return True
+    if data[4:5] < b"2":
+        return False
+    block = timecnt * 4 + timecnt + typecnt * 6 + charcnt + leapcnt * 8 + isstdcnt + isutcnt
+    second = 44 + block
+    if block < 0 or len(data) < second + 44 or data[second : second + 4] != b"TZif":
+        return False
+    return struct.unpack(">l", data[second + 28 : second + 32])[0] != 0
+
 
 RunStatus = Literal["exited", "signaled", "timeout", "overflow", "spawn_failed"]
 
@@ -950,6 +969,8 @@ class Gateway:
                 raise ZoneError("unreadable zone file") from None
             if len(data) > _ZONE_MAX_BYTES:
                 raise ZoneError("zone file too large")
+            if _counts_leap_seconds(data):
+                raise ZoneError("a zone with leap seconds")
             try:
                 return zoneinfo.ZoneInfo.from_file(io.BytesIO(data), key=key)
             except Exception:  # any parse failure is one outcome; its text is not kept
