@@ -400,7 +400,6 @@ class _Attempt:
     """What one worker did with one outbox row."""
 
     ran: bool = False
-    not_started: bool = False  # a signal came first: the row is not touched (C-64)
     word: str | None = None  # the failure word of a run that failed
     gave_up: bool = False  # that run was the last one
 
@@ -454,7 +453,7 @@ def _outbox_attempt(run: _Run, row: outbox.Row, hook: Hook) -> _Attempt:
     flush runs it (at least once, design C-64); a hook already running is like a call in progress
     and finishes within its timeout."""
     if run.trap.received is not None:
-        return _Attempt(not_started=True)
+        return _Attempt()  # a signal came first: the row is not touched (C-64)
     token = run.gateway.new_token()
     lease = math.ceil(hook.timeout) + outbox.LEASE_GRACE_S
     try:

@@ -231,33 +231,36 @@ def test_a_real_sigterm_before_the_hook_starts_keeps_the_row_for_a_later_flush(
     assert len(h.runs()) == 1
 
 
-def test_a_real_sigterm_while_a_row_is_leased_leaves_the_lease_and_the_row_alone(
+def test_a_real_sigterm_with_a_due_row_under_a_lapsed_lease_does_not_claim_it(
     rig: Rig, make_hook: MakeHook
 ) -> None:
-    """The row is leased by another flusher: the signalled flush neither starts it nor touches it,
-    and a later flush runs it once the lease has lapsed."""
+    """The row is due and its lease (another flusher's) has lapsed, so only the trap check keeps
+    the signalled flush from claiming and running it; a later flush runs it once."""
     h = make_hook()
     s = Setup(rig, **hooks_config(h))
     s.fail("boom")
     marker = rig.tmp_path / "pid-d"
     proc = child(rig, _SIGNALLED, marker)
     assert int(wait_for_file(marker)) == proc.pid
-    lease = int(time.time()) + 3600
+    past = int(time.time()) - 600  # the child works on the real clock
     conn = sqlite3.connect(rig.state / "state.db")
     conn.execute(
         "UPDATE hook_outbox SET attempts = 1, claimed_by = 'other', claim_expires = ?,"
         " next_attempt = ?",
-        (lease, lease),
+        (past + 300, past),
     )
     conn.commit()
     conn.close()
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=20) == 128 + signal.SIGTERM
+    time.sleep(0.3)  # a hook started by mistake would have run by now
     assert h.runs() == []
-    assert rig.query("SELECT attempts, claimed_by, claim_expires FROM hook_outbox") == [
-        (1, "other", lease)
-    ]
-    rig.clock.jump_wall(time.time() - NOW + 3601)  # the lease and the delay have passed
+    assert rig.query(
+        "SELECT attempts, claimed_by, claim_expires, next_attempt FROM hook_outbox"
+    ) == [(1, "other", past + 300, past)]
+    rig.clock.jump_wall(time.time() - NOW + 60)
     assert s.flush()[0] == 0
     assert len(h.runs()) == 1
     assert rig.query("SELECT COUNT(*) FROM hook_outbox") == [(0,)]
+    s.flush()
+    assert len(h.runs()) == 1
