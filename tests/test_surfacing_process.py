@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -18,6 +19,7 @@ from notice_route.queue import insert_delivery
 from notice_route.store import open_store
 from tests.alerts_support import MakeHook, Setup, hooks_config
 from tests.fakes import scrubbed_env
+from tests.flush_support import checked_log
 from tests.send_support import NOW, Rig
 
 _HAVE_ZONES = any((Path(d) / "America" / "New_York").is_file() for d in SYSTEM_TZ_DIRS)
@@ -52,6 +54,19 @@ _AFTER_COMMIT = (
     + "    taken = real(run, store)\n"
     + "    announce()\n"
     + "    time.sleep(30)\n"
+    + "    return taken\n"
+    + "flush_mod._take_surfaced = take\n"
+    + "sys.exit(main(['flush', '--json'], gw))\n"
+)
+_SIGNALLED = (
+    _HEAD
+    + "real = flush_mod._take_surfaced\n"
+    + "def take(run, store):\n"
+    + "    taken = real(run, store)\n"
+    + "    announce()\n"
+    + "    end = time.monotonic() + 20\n"  # the real signal sets the trap; bounded
+    + "    while run.trap.received is None and time.monotonic() < end:\n"
+    + "        time.sleep(0.01)\n"
     + "    return taken\n"
     + "flush_mod._take_surfaced = take\n"
     + "sys.exit(main(['flush', '--json'], gw))\n"
@@ -186,3 +201,63 @@ def test_two_flushers_taking_one_row_per_run_split_sixty_rows_exactly(rig: Rig) 
     assert not set(taken[0]) & set(taken[1])  # disjoint
     assert sorted(taken[0] + taken[1]) == list(range(1, 61))  # complete
     assert [r[4] for r in s.surfaced()] == [1] * 60
+
+
+def signal_when_announced(proc: subprocess.Popen[bytes], marker: Path) -> int:
+    assert int(wait_for_file(marker)) == proc.pid  # the exact child
+    proc.send_signal(signal.SIGTERM)
+    return proc.wait(timeout=20)
+
+
+def test_a_real_sigterm_before_the_hook_starts_keeps_the_row_for_a_later_flush(
+    rig: Rig, make_hook: MakeHook
+) -> None:
+    """#92: nothing is started on the signal path, no record is written, the row is untouched."""
+    h = make_hook()
+    s = Setup(rig, **hooks_config(h))
+    s.fail("boom")
+    marker = rig.tmp_path / "pid-c"
+    code = signal_when_announced(child(rig, _SIGNALLED, marker), marker)
+    assert code == 128 + signal.SIGTERM
+    time.sleep(0.3)  # a detached start would have run by now
+    assert h.runs() == []
+    assert rig.query("SELECT attempts, claimed_by FROM hook_outbox") == [(0, None)]
+    assert not [x for x in checked_log(rig) if x["record"] == "hook"]
+    rig.clock.jump_wall(time.time() - NOW + 60)
+    assert s.flush()[0] == 0
+    assert len(h.runs()) == 1
+    assert rig.query("SELECT COUNT(*) FROM hook_outbox") == [(0,)]
+    s.flush()
+    assert len(h.runs()) == 1
+
+
+def test_a_real_sigterm_while_a_row_is_leased_leaves_the_lease_and_the_row_alone(
+    rig: Rig, make_hook: MakeHook
+) -> None:
+    """The row is leased by another flusher: the signalled flush neither starts it nor touches it,
+    and a later flush runs it once the lease has lapsed."""
+    h = make_hook()
+    s = Setup(rig, **hooks_config(h))
+    s.fail("boom")
+    marker = rig.tmp_path / "pid-d"
+    proc = child(rig, _SIGNALLED, marker)
+    assert int(wait_for_file(marker)) == proc.pid
+    lease = int(time.time()) + 3600
+    conn = sqlite3.connect(rig.state / "state.db")
+    conn.execute(
+        "UPDATE hook_outbox SET attempts = 1, claimed_by = 'other', claim_expires = ?,"
+        " next_attempt = ?",
+        (lease, lease),
+    )
+    conn.commit()
+    conn.close()
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=20) == 128 + signal.SIGTERM
+    assert h.runs() == []
+    assert rig.query("SELECT attempts, claimed_by, claim_expires FROM hook_outbox") == [
+        (1, "other", lease)
+    ]
+    rig.clock.jump_wall(time.time() - NOW + 3601)  # the lease and the delay have passed
+    assert s.flush()[0] == 0
+    assert len(h.runs()) == 1
+    assert rig.query("SELECT COUNT(*) FROM hook_outbox") == [(0,)]

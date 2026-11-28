@@ -327,9 +327,11 @@ def test_a_hook_that_raises_does_not_stop_the_later_detached_starts(
     assert sync.runs() == []
 
 
-def test_after_a_signal_no_sync_hook_is_started_and_the_taken_ones_go_detached(
+def test_after_a_signal_no_sync_hook_is_started_and_its_row_stays_for_a_later_flush(
     rig: Rig, make_hook: MakeHook, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """At least once on the signal path (#92, design C-64): nothing is started, nothing is logged
+    and the row is left as it was; the next flush runs it once."""
     from notice_route import flush as flush_mod
 
     h = make_hook(sleep=0.2)
@@ -347,12 +349,44 @@ def test_after_a_signal_no_sync_hook_is_started_and_the_taken_ones_go_detached(
     code, _, err = rig.run("flush", "--json")
     assert code == 128 + signal.SIGTERM and time.monotonic() - t0 < 5
     assert s.ops.events("invoke") == []  # no further call after the signal
-    run = h.wait_for("run")  # started once, detached, by the supervisor
-    assert hook_errors(json.loads(run["stdin"])) == []
-    assert len(h.runs()) == 1 and "failed" not in err
+    time.sleep(0.5)  # a hook started detached would have run by now
+    assert h.runs() == [] and "failed" not in err
     assert s.surfaced()[0][4] == 1  # taken: not lost
-    logged = [x for x in checked_log(rig) if x["record"] == "hook"]
-    assert [(x["mode"], x["result"]) for x in logged] == [("sync", "started")]
+    assert [x for x in checked_log(rig) if x["record"] == "hook"] == []
+    assert rig.query("SELECT attempts, claimed_by, claim_expires FROM hook_outbox") == [
+        (0, None, None)
+    ]
+    monkeypatch.undo()
+    code, _, _ = s.flush()
+    assert code == 0 and len(h.runs()) == 1
+    assert rig.query("SELECT COUNT(*) FROM hook_outbox") == [(0,)]
+    s.flush()
+    assert len(h.runs()) == 1  # once
+
+
+def test_repeated_signals_never_spend_an_attempt(
+    rig: Rig, make_hook: MakeHook, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from notice_route import flush as flush_mod
+
+    h = make_hook()
+    s = with_hooks(rig, h)
+    s.fail("boom")
+    real = flush_mod._take_surfaced
+
+    def take_then_signal(run: Any, store: Any) -> Any:
+        taken = real(run, store)
+        run.trap.received = signal.SIGTERM
+        return taken
+
+    monkeypatch.setattr(flush_mod, "_take_surfaced", take_then_signal)
+    for _ in range(8):  # more than the six attempts of a row
+        assert rig.run("flush", "--json")[0] == 128 + signal.SIGTERM
+    assert h.runs() == []
+    assert rig.query("SELECT attempts FROM hook_outbox") == [(0,)]
+    monkeypatch.undo()
+    s.flush()
+    assert len(h.runs()) == 1 and rig.query("SELECT COUNT(*) FROM hook_outbox") == [(0,)]
 
 
 def test_the_hooks_are_logged_with_the_observed_result(rig: Rig, make_hook: MakeHook) -> None:
