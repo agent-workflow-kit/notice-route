@@ -104,6 +104,14 @@ class _Parser(argparse.ArgumentParser):
         raise _ArgvError
 
 
+def _add_noop_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--exit-zero-on-noop",
+        action="store_true",
+        help="exit 0 instead of 22 when there is nothing to do (the output is the same)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog=PROG, description=DESCRIPTION, allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"{PROG} {__version__}")
@@ -132,16 +140,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_global_flags(test, top=False)
     _add_config_flag(test)
     _add_input_flags(test)
+    _add_noop_flag(test)
 
     send = commands.add_parser("send", help="route one notification", allow_abbrev=False)
     _add_global_flags(send, top=False)
     _add_input_flags(send)
     send.add_argument("--dry-run", action="store_true", help="same as test; changes nothing")
-    send.add_argument(
-        "--exit-zero-on-noop",
-        action="store_true",
-        help="exit 0 instead of 22 when there is nothing to do (the output is the same)",
-    )
+    _add_noop_flag(send)
     _add_audit_flags(send)
     # Parsed only to refuse it with exit 2 `usage`: send never reads a config from a flag.
     send.add_argument("--config", metavar="PATH", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -485,8 +490,8 @@ def _dry_run_text(doc: dict[str, Any]) -> None:
 
 
 def _noop_exit(args: argparse.Namespace, code: int) -> int:
-    """``send --exit-zero-on-noop``: only the final mapping changes, 22 becomes 0. Only ``send``
-    (``--dry-run`` included) has the flag; every other code, 128+N included, stays."""
+    """``--exit-zero-on-noop``: only the final mapping changes, 22 becomes 0. Only ``send``
+    (``--dry-run`` included) and ``test`` have the flag; every other code, 128+N included, stays."""
     if code == EXIT_NOOP and getattr(args, "exit_zero_on_noop", False):
         return 0
     return code
@@ -716,8 +721,8 @@ def _run_prune(args: argparse.Namespace, gateway: Gateway) -> int:
     result = run_prune(gateway, config, PruneOptions(_default_actor(gateway), args.dry_run))
     doc = result.document
     assert doc is not None
-    for text in result.warnings:  # as send and flush: a warning is printed under --quiet too
-        _guarded(gateway, "err", lambda text=text: _err(f"{PROG}: warning: {_safe(text)}\n"))
+    if not args.quiet:  # unlike send and flush, whose warnings stay (interface: Global flags)
+        _warn_lines(gateway, result.warnings)
     if args.json:
         _json(doc)
     elif not args.quiet:

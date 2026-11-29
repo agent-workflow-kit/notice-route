@@ -10,8 +10,11 @@ of the merged sections and that no name or key is defined twice).
 Rules kept here (docs/interface.md, Config and Files):
 
 - The config directory, ``config.d`` and every file must be owned by the user and not group- or
-  world-writable; files are opened with ``O_NOFOLLOW``, so a symlink (also a symlinked
-  directory) is refused (``config_unsafe``). The 256 KiB limit applies to the bytes read and
+  world-writable. Files are opened with ``O_NOFOLLOW``, so a symlinked file is refused
+  (``config_unsafe``); a symlinked directory is followed and the directory it resolves to is
+  checked on the open descriptor (a link to an unsafe one, a loop and a dangling link are
+  ``config_unsafe``). With ``--config`` the directory of the named file is not checked, only
+  the file is. The 256 KiB limit applies to the bytes read and
   1 MiB to all files together (the file whose read crosses it is ``config_invalid``); at most 256
   drop-ins and 4096 directory entries of any name. A missing config directory or ``config.yaml``
   is "unconfigured" (``None``);
@@ -337,7 +340,11 @@ def load_config(gateway: Gateway, config_path: str | None = None) -> LoadedConfi
     data: dict[str, Any] = {}
     files: list[str] = []
     try:
-        dirh = gateway.open_config_dir(directory)
+        # A symlink is followed and its target checked on the descriptor; the directory of a
+        # path the user named with --config is not checked, only the file in it.
+        dirh = gateway.open_config_dir(
+            directory, follow_symlink=True, check_owner_mode=not explicit
+        )
     except UnsafePathError:
         dirh, failure = None, ConfigError("config_unsafe", ".")
     except (OSError, ValueError):
@@ -401,7 +408,7 @@ def _open_dropin_dir(gateway: Gateway, parent: DirHandle) -> DirHandle | None:
     failure: ConfigError | None = None
     sub: DirHandle | None = None
     try:
-        sub = gateway.open_config_dir("config.d", parent=parent)
+        sub = gateway.open_config_dir("config.d", parent=parent, follow_symlink=True)
     except UnsafePathError:
         failure = ConfigError("config_unsafe", "config.d")
     except (OSError, ValueError):

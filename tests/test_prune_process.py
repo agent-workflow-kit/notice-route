@@ -31,7 +31,9 @@ def send_body(text: str) -> bytes:
 
 def test_prune_during_sends_and_a_flush_loses_and_duplicates_nothing(rig: Rig) -> None:
     n = rig.notifier()
-    rig.configure({"chat": {"notifier": n, "max_per_hour": 0}})
+    # sends queue behind the flush on the destination lock; the default lock_wait (2s) would turn
+    # a send slowed by machine load into queued_retry/lock_busy, which this test counts as lost
+    rig.configure({"chat": {"notifier": n, "max_per_hour": 0}}, lock_wait="30s")
     t = real_now()
     add_many_deliveries(rig, 12_000, t - 40 * DAY)
     add_many_event_ids(rig, 2_500, t - 20 * DAY)

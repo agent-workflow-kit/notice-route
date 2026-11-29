@@ -300,3 +300,153 @@ def test_list_dir_twice_gives_the_same_names(gw: Gateway, tmp_path: Path) -> Non
     _file(cfg / "a.yaml")
     with _handle(gw, cfg) as parent:
         assert gw.list_dir(parent, limit=10) == gw.list_dir(parent, limit=10) == ["a.yaml"]
+
+
+# --- open_config_dir: following a checked symlink, skipping the directory check (#90) ----------
+
+
+def _follow(gw: Gateway, path: Path) -> gateway.DirHandle | None:
+    return gw.open_config_dir(str(path), follow_symlink=True)
+
+
+def test_follow_symlink_opens_the_resolved_directory(gw: Gateway, tmp_path: Path) -> None:
+    real = _dir(tmp_path / "real")
+    _file(real / "config.yaml", b"a: 1\n")
+    (tmp_path / "link").symlink_to(real)
+    handle = _follow(gw, tmp_path / "link")
+    assert handle is not None
+    with handle:
+        assert gw.read_config_file(handle, "config.yaml", 100) == b"a: 1\n"
+
+
+def test_follow_symlink_through_a_chain_of_links(gw: Gateway, tmp_path: Path) -> None:
+    real = _dir(tmp_path / "real")
+    (tmp_path / "one").symlink_to(real)
+    (tmp_path / "two").symlink_to(tmp_path / "one")
+    handle = _follow(gw, tmp_path / "two")
+    assert handle is not None
+    handle.close()
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o777, 0o720, 0o702])
+def test_follow_symlink_to_a_writable_directory_is_refused(
+    gw: Gateway, tmp_path: Path, mode: int
+) -> None:
+    real = _dir(tmp_path / "real", mode)
+    (tmp_path / "link").symlink_to(real)
+    with pytest.raises(UnsafePathError) as info:
+        _follow(gw, tmp_path / "link")
+    assert info.value.reason == "mode"
+
+
+def test_follow_symlink_to_a_directory_of_another_owner_is_refused(
+    gw: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "link").symlink_to(_dir(tmp_path / "real"))
+    _as_other_user(monkeypatch)
+    with pytest.raises(UnsafePathError) as info:
+        _follow(gw, tmp_path / "link")
+    assert info.value.reason == "owner"
+
+
+def test_the_link_itself_may_sit_in_a_writable_directory(gw: Gateway, tmp_path: Path) -> None:
+    # Only the resolved target is checked; the directory that holds the link is not.
+    home = _dir(tmp_path / "home", 0o777)
+    (home / "link").symlink_to(_dir(tmp_path / "real"))
+    handle = _follow(gw, home / "link")
+    assert handle is not None
+    handle.close()
+    home.chmod(0o700)
+
+
+def test_follow_symlink_loop_is_refused(gw: Gateway, tmp_path: Path) -> None:
+    (tmp_path / "a").symlink_to(tmp_path / "b")
+    (tmp_path / "b").symlink_to(tmp_path / "a")
+    with pytest.raises(UnsafePathError):
+        _follow(gw, tmp_path / "a")
+    (tmp_path / "self").symlink_to(tmp_path / "self")
+    with pytest.raises(UnsafePathError):
+        _follow(gw, tmp_path / "self")
+
+
+def test_follow_symlink_dangling_is_refused_not_missing(gw: Gateway, tmp_path: Path) -> None:
+    (tmp_path / "link").symlink_to(tmp_path / "gone")
+    with pytest.raises(UnsafePathError) as info:
+        _follow(gw, tmp_path / "link")
+    assert info.value.reason == "not_directory"
+
+
+def test_follow_symlink_to_a_file_is_refused(gw: Gateway, tmp_path: Path) -> None:
+    _file(tmp_path / "f")
+    (tmp_path / "link").symlink_to(tmp_path / "f")
+    with pytest.raises(UnsafePathError) as info:
+        _follow(gw, tmp_path / "link")
+    assert info.value.reason == "not_directory"
+
+
+def test_follow_symlink_missing_is_still_none(gw: Gateway, tmp_path: Path) -> None:
+    assert _follow(gw, tmp_path / "nope") is None
+    assert _follow(gw, tmp_path / "nope" / "deeper") is None
+
+
+def test_follow_symlink_relative_to_a_parent_handle(gw: Gateway, tmp_path: Path) -> None:
+    cfg = _dir(tmp_path / "cfg")
+    (cfg / "config.d").symlink_to(_dir(tmp_path / "elsewhere"))
+    with gw.open_config_dir(str(cfg)) as parent:  # type: ignore[union-attr]
+        sub = gw.open_config_dir("config.d", parent=parent, follow_symlink=True)
+        assert sub is not None
+        sub.close()
+        # a dangling link below a handle is refused too
+        (cfg / "gone").symlink_to(tmp_path / "gone")
+        with pytest.raises(UnsafePathError):
+            gw.open_config_dir("gone", parent=parent, follow_symlink=True)
+
+
+def test_a_link_swapped_after_the_open_does_not_change_what_is_read(
+    gw: Gateway, tmp_path: Path
+) -> None:
+    good = _dir(tmp_path / "good")
+    _file(good / "config.yaml", b"from: good\n")
+    evil = _dir(tmp_path / "evil", 0o777)  # unsafe, and holds other content
+    _file(evil / "config.yaml", b"from: evil\n")
+    link = tmp_path / "link"
+    link.symlink_to(good)
+    handle = _follow(gw, link)
+    assert handle is not None
+    link.unlink()
+    link.symlink_to(evil)  # swapped after the check
+    with handle:
+        assert gw.read_config_file(handle, "config.yaml", 100) == b"from: good\n"
+    evil.chmod(0o700)
+
+
+def test_without_follow_a_symlink_is_still_refused_by_default(gw: Gateway, tmp_path: Path) -> None:
+    (tmp_path / "link").symlink_to(_dir(tmp_path / "real"))
+    with pytest.raises(UnsafePathError):
+        gw.open_config_dir(str(tmp_path / "link"))
+    with pytest.raises(UnsafePathError):
+        gw.open_config_dir(str(tmp_path / "link"), follow_symlink=False)
+
+
+def test_unchecked_directory_may_be_writable_or_foreign(
+    gw: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = _dir(tmp_path / "shared", 0o777)
+    handle = gw.open_config_dir(str(target), check_owner_mode=False)
+    assert handle is not None
+    handle.close()
+    _as_other_user(monkeypatch)
+    handle = gw.open_config_dir(str(target), check_owner_mode=False)
+    assert handle is not None
+    handle.close()
+    target.chmod(0o700)
+
+
+def test_unchecked_directory_must_still_be_a_directory_and_may_be_missing(
+    gw: Gateway, tmp_path: Path
+) -> None:
+    _file(tmp_path / "f")
+    with pytest.raises(UnsafePathError) as info:
+        gw.open_config_dir(str(tmp_path / "f"), check_owner_mode=False)
+    assert info.value.reason == "not_directory"
+    assert gw.open_config_dir(str(tmp_path / "nope"), check_owner_mode=False) is None

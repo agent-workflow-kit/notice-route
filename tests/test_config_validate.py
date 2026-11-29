@@ -1109,6 +1109,20 @@ def test_a_refused_zone_name_is_refused_under_a_prefix_too(tmp_path: Path, key: 
     assert info.value.key == "quiet_hours.night.timezone"
 
 
+@pytest.mark.parametrize("key", ["right/UTC", "Right/UTC", "RIGHT/UTC", "right/Europe/London"])
+def test_a_right_zone_is_config_invalid_even_when_the_file_exists(tmp_path: Path, key: str) -> None:
+    zones = tmp_path / "zones"
+    for prefix in ("right", "Right", "RIGHT"):
+        (zones / prefix / "Europe").mkdir(parents=True)
+        (zones / prefix / "UTC").write_bytes(_utc_source())
+        (zones / prefix / "Europe" / "London").write_bytes(_utc_source())
+    cfg = build({"quiet_hours.night.timezone": key})
+    with pytest.raises(ConfigError) as info:
+        validate_config(cfg, Gateway(tz_dirs=(str(zones),)))
+    assert info.value.code == "config_invalid"
+    assert info.value.key == "quiet_hours.night.timezone"
+
+
 def _non_str_keys() -> list[tuple[dict[str, Any], str]]:
     dest = {"kind": "generic", "cmd": ["/bin/x"]}
     return [

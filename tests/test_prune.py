@@ -682,7 +682,8 @@ def test_a_log_that_cannot_be_written_warns_once_and_changes_no_result(
     add_queue_row(rig, source_sql="'b'")
     code, doc, err = prune(rig, *extra)
     assert (code, doc["deleted"]) == (0, deleted(queue=2))
-    assert err == "notice-route: warning: the log could not be written\n"  # once, not per line
+    # once, not per line; --quiet drops it (interface: Global flags)
+    assert err == ("" if extra else "notice-route: warning: the log could not be written\n")
     assert target.read_text() == ""
     assert counts(rig)["queue"] == 0
 

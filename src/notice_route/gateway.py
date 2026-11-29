@@ -25,6 +25,7 @@ import selectors
 import signal
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -90,6 +91,24 @@ SYSTEM_TZ_DIRS = (
 _ZONE_KEY = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,2}")
 _ZONE_REFUSED = frozenset({"localtime", "posixrules", "factory"})
 _ZONE_MAX_BYTES = 256 * 1024
+
+
+def _counts_leap_seconds(data: bytes) -> bool:
+    """True when a TZif file (either header of a version 2+ file) has a nonzero leap-second
+    count. Short or malformed data is False: the parser then refuses it."""
+    if data[:4] != b"TZif" or len(data) < 44:
+        return False
+    isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt = struct.unpack(">6l", data[20:44])
+    if leapcnt != 0:
+        return True
+    if data[4:5] < b"2":
+        return False
+    block = timecnt * 4 + timecnt + typecnt * 6 + charcnt + leapcnt * 8 + isstdcnt + isutcnt
+    second = 44 + block
+    if block < 0 or len(data) < second + 44 or data[second : second + 4] != b"TZif":
+        return False
+    return struct.unpack(">l", data[second + 28 : second + 32])[0] != 0
+
 
 RunStatus = Literal["exited", "signaled", "timeout", "overflow", "spawn_failed"]
 
@@ -804,18 +823,32 @@ class Gateway:
                 except (ValueError, TypeError):
                     pass
 
-    def open_config_dir(self, path: str, parent: DirHandle | None = None) -> DirHandle | None:
+    def open_config_dir(
+        self,
+        path: str,
+        parent: DirHandle | None = None,
+        *,
+        follow_symlink: bool = False,
+        check_owner_mode: bool = True,
+    ) -> DirHandle | None:
         """Open an existing config directory without creating anything; ``None`` when absent.
 
         ``path`` is any path without NUL when ``parent`` is None (relative paths use the working
         directory), else one plain component inside ``parent``. The last component is opened
-        with ``O_NOFOLLOW``; it is refused (:class:`UnsafePathError`) when it is a symlink or
-        not a directory (``not_directory``), is not owned by the effective user (``owner``) or
-        is group- or world-writable (``mode``). Unlike :meth:`open_private_dir`, read access for
-        group and world is accepted, and setgid and sticky bits are tolerated. A missing
-        directory, or a missing parent on the way (also one that is not a directory), is ``None``.
-        Other ``OSError`` values (``PermissionError``, ``ENAMETOOLONG``) propagate.
-        The caller closes the handle.
+        with ``O_NOFOLLOW`` unless ``follow_symlink``; it is refused (:class:`UnsafePathError`)
+        when it is a symlink (not followed) or not a directory (``not_directory``), is not owned
+        by the effective user (``owner``) or is group- or world-writable (``mode``). Unlike
+        :meth:`open_private_dir`, read access for group and world is accepted, and setgid and
+        sticky bits are tolerated. A missing directory, or a missing parent on the way (also one
+        that is not a directory), is ``None``.
+
+        ``follow_symlink`` follows a symlink in the last component: the checks then run with
+        ``fstat`` on the descriptor that was opened, so they judge the resolved target and the
+        link cannot be swapped between the check and the use. A loop and a link that cannot be
+        followed (dangling) are ``not_directory``, not "missing". ``check_owner_mode=False``
+        skips the ``owner`` and ``mode`` checks (the directory is still opened as a directory):
+        for the directory of a path the user named. Other ``OSError`` values
+        (``PermissionError``, ``ENAMETOOLONG``) propagate. The caller closes the handle.
         """
         if not isinstance(path, str) or "\x00" in path:
             raise ValueError("path must be a string without NUL")
@@ -827,11 +860,14 @@ class Gateway:
             if path == "":
                 raise ValueError("path must not be empty")
             shown, dir_fd = path, None
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        if not follow_symlink:
+            flags |= os.O_NOFOLLOW
         try:
-            fd = os.open(
-                path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd
-            )
+            fd = os.open(path, flags, dir_fd=dir_fd)
         except FileNotFoundError:
+            if follow_symlink and _last_component_exists(path, dir_fd):
+                raise UnsafePathError("not_directory", shown) from None  # a dangling link
             return None
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
@@ -843,10 +879,11 @@ class Gateway:
             info = os.fstat(fd)
             if not stat.S_ISDIR(info.st_mode):
                 raise UnsafePathError("not_directory", shown)
-            if info.st_uid != os.geteuid():
-                raise UnsafePathError("owner", shown)
-            if info.st_mode & 0o022:  # group or world write
-                raise UnsafePathError("mode", shown)
+            if check_owner_mode:
+                if info.st_uid != os.geteuid():
+                    raise UnsafePathError("owner", shown)
+                if info.st_mode & 0o022:  # group or world write
+                    raise UnsafePathError("mode", shown)
         except BaseException:
             os.close(fd)
             raise
@@ -899,7 +936,8 @@ class Gateway:
 
         ``key`` must match ``[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}`` and be at most 64
         characters, so it cannot leave the directory; ``localtime``, ``posixrules`` and
-        ``Factory`` (any case, as the last path segment) are refused. The file is read here, at most
+        ``Factory`` (any case, as the last path segment) and every name under ``right/`` (any
+        case: those zones count leap seconds) are refused. The file is read here, at most
         256 KiB, a regular file (symlinks are followed: the database links its aliases), and
         parsed from memory, so the environment's search path plays no part. Any failure is one
         :class:`ZoneError`.
@@ -909,6 +947,7 @@ class Gateway:
             or len(key) > 64
             or not _ZONE_KEY.fullmatch(key)
             or key.rsplit("/", 1)[-1].lower() in _ZONE_REFUSED
+            or key.split("/", 1)[0].lower() == "right"  # leap-second zones: off by ~27 s
         ):
             raise ZoneError("not a usable time zone name")
         for base in self.tz_dirs:
@@ -930,6 +969,8 @@ class Gateway:
                 raise ZoneError("unreadable zone file") from None
             if len(data) > _ZONE_MAX_BYTES:
                 raise ZoneError("zone file too large")
+            if _counts_leap_seconds(data):
+                raise ZoneError("a zone with leap seconds")
             try:
                 return zoneinfo.ZoneInfo.from_file(io.BytesIO(data), key=key)
             except Exception:  # any parse failure is one outcome; its text is not kept
