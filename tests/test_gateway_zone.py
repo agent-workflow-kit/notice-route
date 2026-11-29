@@ -170,3 +170,66 @@ def test_a_read_error_is_one_zone_error_and_closes_the_descriptor(
         Gateway(tz_dirs=(str(zones),)).load_zone("Z")
     assert info.value.__cause__ is None
     assert opened[0].closed
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["right/UTC", "Right/UTC", "RIGHT/Europe/London", "rIgHt/America/New_York"],
+)
+def test_right_zones_are_refused_whatever_the_case_even_when_the_file_exists(
+    zones: Path, key: str
+) -> None:
+    for sub in ("right", "Right", "RIGHT", "rIgHt"):
+        for leaf in ("UTC", "b", "Europe/London", "America/New_York"):
+            target = zones / sub / leaf
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(_utc_bytes())
+    with pytest.raises(ZoneError):
+        Gateway(tz_dirs=(str(zones),)).load_zone(key)
+
+
+@pytest.mark.parametrize("key", ["posix/UTC", "rights/UTC", "Area/right", "righty"])
+def test_names_that_only_look_like_right_zones_still_load(zones: Path, key: str) -> None:
+    target = zones / key
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(_utc_bytes())
+    assert Gateway(tz_dirs=(str(zones),)).load_zone(key).key == key
+
+
+def _tzif(version: bytes, leap: int, *, wide: bool) -> bytes:
+    """One TZif data block for UTC with ``leap`` leap-second records (``wide``: 64-bit times)."""
+    header = b"TZif" + version + b"\x00" * 15 + struct.pack(">6l", 0, 0, leap, 0, 1, 4)
+    records = (struct.pack(">qi", 100, 1) if wide else struct.pack(">ll", 100, 1)) * leap
+    return header + struct.pack(">lBB", 0, 0, 0) + b"UTC\x00" + records
+
+
+def _v2_bytes(first_leap: int, second_leap: int) -> bytes:
+    return _tzif(b"2", first_leap, wide=False) + _tzif(b"2", second_leap, wide=True) + b"\nUTC0\n"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _tzif(b"\x00", 1, wide=False),
+        _v2_bytes(1, 1),
+        _v2_bytes(0, 1),
+    ],
+    ids=["v1", "v2-both", "v2-second-only"],
+)
+def test_a_leap_second_zone_file_is_refused_whatever_its_name(zones: Path, data: bytes) -> None:
+    (zones / "Alias").mkdir()
+    (zones / "Alias" / "Leap").write_bytes(data)
+    with pytest.raises(ZoneError):
+        Gateway(tz_dirs=(str(zones),)).load_zone("Alias/Leap")
+
+
+def test_a_zone_file_without_leap_seconds_still_loads_under_any_name(zones: Path) -> None:
+    (zones / "Alias").mkdir()
+    (zones / "Alias" / "Plain").write_bytes(_v2_bytes(0, 0))
+    assert Gateway(tz_dirs=(str(zones),)).load_zone("Alias/Plain").key == "Alias/Plain"
+
+
+def test_a_real_system_zone_still_loads() -> None:
+    if _SYSTEM is None or not (_SYSTEM / "Europe" / "London").is_file():
+        pytest.skip("no system time zone database")
+    assert Gateway().load_zone("Europe/London").key == "Europe/London"

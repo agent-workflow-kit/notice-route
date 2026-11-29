@@ -233,15 +233,104 @@ def test_config_option_file_problems_are_keyed_config(env: Env, tmp_path: Path) 
     unsafe(env, "--config", str(bad))
 
 
-def test_config_option_directory_is_checked_like_the_config_directory(
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o777, 0o720, 0o702])
+def test_config_option_parent_directory_is_not_checked(env: Env, tmp_path: Path, mode: int) -> None:
+    d = tmp_path / "d"
+    d.mkdir()
+    d.chmod(mode)
+    (d / "c.yaml").write_text("enabled: true\n")
+    (d / "c.yaml").chmod(0o600)
+    loaded = env.load(str(d / "c.yaml"))
+    assert loaded is not None
+    assert loaded.data == {"enabled": True}
+    d.chmod(0o700)
+
+
+def test_config_option_parent_owned_by_someone_else_is_not_checked(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = tmp_path / "d"
+    d.mkdir(mode=0o700)
+    main = d / "c.yaml"
+    main.write_text("enabled: true\n")
+    main.chmod(0o600)
+    real_fstat = os.fstat
+    identity = (d.stat().st_dev, d.stat().st_ino)
+
+    def fstat(fd: int) -> os.stat_result:  # only the directory looks foreign
+        st = real_fstat(fd)
+        if (st.st_dev, st.st_ino) != identity:
+            return st
+        fields = [int(st[i]) for i in range(10)]
+        fields[4] = st.st_uid + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(gateway.os, "fstat", fstat)
+    assert env.load(str(main)) is not None
+
+
+@pytest.mark.parametrize("mode", [0o620, 0o602, 0o660, 0o666])
+def test_config_option_file_writable_by_others_is_still_unsafe(
+    env: Env, tmp_path: Path, mode: int
+) -> None:
+    d = tmp_path / "d"
+    d.mkdir()
+    d.chmod(0o777)  # a shared directory does not excuse the file
+    (d / "c.yaml").write_text("enabled: true\n")
+    (d / "c.yaml").chmod(mode)
+    unsafe(env, "--config", str(d / "c.yaml"))
+    d.chmod(0o700)
+
+
+def test_config_option_file_owned_by_someone_else_is_still_unsafe(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = tmp_path / "d"
+    d.mkdir(mode=0o700)
+    foreign_owner(monkeypatch, _good_file(d / "c.yaml"))
+    unsafe(env, "--config", str(d / "c.yaml"))
+
+
+def test_config_option_config_d_beside_it_is_still_checked(env: Env, tmp_path: Path) -> None:
+    d = tmp_path / "d"
+    d.mkdir(mode=0o777)
+    _good_file(d / "c.yaml")
+    (d / "config.d").mkdir()
+    (d / "config.d").chmod(0o770)
+    _good_file(d / "config.d" / "x.yaml", "rules: []\n")
+    unsafe(env, "config.d", str(d / "c.yaml"))
+    (d / "config.d").chmod(0o700)
+    d.chmod(0o700)
+
+
+def test_config_option_parent_that_is_a_symlink_is_followed(env: Env, tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    _good_file(real / "c.yaml")
+    (tmp_path / "link").symlink_to(real)
+    loaded = env.load(str(tmp_path / "link" / "c.yaml"))
+    assert loaded is not None
+    assert loaded.data == {"enabled": True}
+
+
+def test_config_option_parent_that_is_a_loop_or_dangling_is_unsafe(
+    env: Env, tmp_path: Path
+) -> None:
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    unsafe(env, ".", str(tmp_path / "loop" / "c.yaml"))
+    (tmp_path / "gone").symlink_to(tmp_path / "nowhere")
+    unsafe(env, ".", str(tmp_path / "gone" / "c.yaml"))
+
+
+def test_config_option_file_symlink_is_still_refused_in_a_shared_directory(
     env: Env, tmp_path: Path
 ) -> None:
     d = tmp_path / "d"
     d.mkdir()
     d.chmod(0o777)
-    (d / "c.yaml").write_text("enabled: true\n")
-    (d / "c.yaml").chmod(0o600)
-    unsafe(env, ".", str(d / "c.yaml"))
+    _good_file(tmp_path / "real.yaml")
+    (d / "c.yaml").symlink_to(tmp_path / "real.yaml")
+    unsafe(env, "--config", str(d / "c.yaml"))
     d.chmod(0o700)
 
 
@@ -265,14 +354,109 @@ def test_config_directory_not_owned_by_the_user_is_unsafe(
     unsafe(env, ".")
 
 
-def test_config_directory_that_is_a_symlink_is_unsafe(env: Env, tmp_path: Path) -> None:
+def _good_file(path: Path, text: str = "enabled: true\n") -> Path:
+    path.write_text(text)
+    path.chmod(0o600)
+    return path
+
+
+def _linked_config(env: Env, tmp_path: Path, mode: int = 0o700) -> Path:
+    """The config directory is a symlink to ``real-cfg`` (a dotfile manager's layout)."""
     real = tmp_path / "real-cfg"
     real.mkdir(mode=0o700)
-    (real / "config.yaml").write_text("enabled: true\n")
-    (real / "config.yaml").chmod(0o600)
+    real.chmod(mode)
+    _good_file(real / "config.yaml")
     env.cfg.parent.mkdir(parents=True)
     env.cfg.symlink_to(real)
+    return real
+
+
+def test_config_directory_that_is_a_symlink_is_followed(env: Env, tmp_path: Path) -> None:
+    _linked_config(env, tmp_path)
+    assert env.data() == {"enabled": True}
+
+
+def test_config_directory_symlink_serves_its_config_d_too(env: Env, tmp_path: Path) -> None:
+    real = _linked_config(env, tmp_path)
+    (real / "config.d").mkdir(mode=0o700)
+    _good_file(real / "config.d" / "10-a.yaml", "lock_wait: 3s\n")
+    loaded = env.load()
+    assert loaded is not None
+    assert loaded.data == {"enabled": True, "lock_wait": "3s"}
+    assert loaded.files == ("config.yaml", "config.d/10-a.yaml")
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o777, 0o720, 0o702])
+def test_config_directory_symlink_to_a_writable_directory_is_unsafe(
+    env: Env, tmp_path: Path, mode: int
+) -> None:
+    real = _linked_config(env, tmp_path, mode)
     unsafe(env, ".")
+    real.chmod(0o700)
+
+
+def test_config_directory_symlink_to_a_foreign_directory_is_unsafe(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = _linked_config(env, tmp_path)
+    foreign_owner(monkeypatch, real)
+    unsafe(env, ".")
+
+
+def test_config_directory_symlink_loop_is_unsafe(env: Env) -> None:
+    env.cfg.parent.mkdir(parents=True)
+    env.cfg.symlink_to(env.cfg)
+    unsafe(env, ".")
+    env.cfg.unlink()
+    (env.cfg.parent / "other").symlink_to(env.cfg)
+    env.cfg.symlink_to(env.cfg.parent / "other")
+    unsafe(env, ".")
+
+
+def test_config_directory_dangling_symlink_is_unsafe_not_unconfigured(
+    env: Env, tmp_path: Path
+) -> None:
+    env.cfg.parent.mkdir(parents=True)
+    env.cfg.symlink_to(tmp_path / "nowhere")
+    unsafe(env, ".")
+
+
+def test_config_directory_symlink_to_a_file_is_unsafe(env: Env, tmp_path: Path) -> None:
+    env.cfg.parent.mkdir(parents=True)
+    _good_file(tmp_path / "f.yaml")
+    env.cfg.symlink_to(tmp_path / "f.yaml")
+    unsafe(env, ".")
+
+
+def test_config_directory_symlink_swapped_after_the_check_is_not_read(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check and every read use one descriptor: retargeting the link in between changes
+    nothing, so an unsafe directory swapped in afterwards is never read."""
+    real = _linked_config(env, tmp_path)
+    evil = tmp_path / "evil"
+    evil.mkdir(mode=0o700)
+    evil.chmod(0o777)
+    _good_file(evil / "config.yaml", "enabled: false\nlock_wait: 9s\n")
+    original = Gateway.open_config_dir
+
+    def swapping(self: Gateway, path: str, *args: Any, **kwargs: Any) -> Any:
+        handle = original(self, path, *args, **kwargs)
+        if env.cfg.is_symlink() and os.readlink(env.cfg) == str(real):
+            env.cfg.unlink()
+            env.cfg.symlink_to(evil)
+        return handle
+
+    monkeypatch.setattr(Gateway, "open_config_dir", swapping)
+    assert env.data() == {"enabled": True}
+    evil.chmod(0o700)
+
+
+def test_default_location_directory_is_still_checked_when_not_a_link(env: Env) -> None:
+    env.main()
+    env.cfg.chmod(0o770)
+    unsafe(env, ".")
+    env.cfg.chmod(0o700)
 
 
 def test_config_directory_that_is_a_file_is_unsafe(env: Env) -> None:
@@ -339,12 +523,75 @@ def test_config_d_not_owned_by_the_user_is_unsafe(
     unsafe(env, "config.d")
 
 
-def test_config_d_that_is_a_symlink_is_unsafe(env: Env, tmp_path: Path) -> None:
+def test_config_d_that_is_a_symlink_is_followed(env: Env, tmp_path: Path) -> None:
     env.main()
     (tmp_path / "elsewhere").mkdir(mode=0o700)
-    (tmp_path / "elsewhere" / "x.yaml").write_text("rules: []\n")
+    _good_file(tmp_path / "elsewhere" / "x.yaml", "lock_wait: 4s\n")
     (env.cfg / "config.d").symlink_to(tmp_path / "elsewhere")
+    loaded = env.load()
+    assert loaded is not None
+    assert loaded.data == {"enabled": True, "lock_wait": "4s"}
+    assert loaded.files == ("config.yaml", "config.d/x.yaml")
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o777])
+def test_config_d_symlink_to_a_writable_directory_is_unsafe(
+    env: Env, tmp_path: Path, mode: int
+) -> None:
+    env.main()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _good_file(elsewhere / "x.yaml", "rules: []\n")
+    elsewhere.chmod(mode)
+    (env.cfg / "config.d").symlink_to(elsewhere)
     unsafe(env, "config.d")
+    elsewhere.chmod(0o700)
+
+
+def test_config_d_symlink_loop_and_dangling_are_unsafe(env: Env, tmp_path: Path) -> None:
+    env.main()
+    (env.cfg / "config.d").symlink_to(env.cfg / "config.d")
+    unsafe(env, "config.d")
+    (env.cfg / "config.d").unlink()
+    (env.cfg / "config.d").symlink_to(tmp_path / "gone")
+    unsafe(env, "config.d")
+
+
+def test_config_d_symlink_to_a_foreign_directory_is_unsafe(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.main()
+    (tmp_path / "elsewhere").mkdir(mode=0o700)
+    (env.cfg / "config.d").symlink_to(tmp_path / "elsewhere")
+    foreign_owner(monkeypatch, tmp_path / "elsewhere")
+    unsafe(env, "config.d")
+
+
+def test_config_d_symlink_swapped_after_the_check_is_not_read(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.main()
+    good = tmp_path / "good"
+    good.mkdir(mode=0o700)
+    _good_file(good / "x.yaml", "lock_wait: 4s\n")
+    evil = tmp_path / "evil"
+    evil.mkdir(mode=0o700)
+    evil.chmod(0o777)
+    _good_file(evil / "x.yaml", "lock_wait: 9s\n")
+    link = env.cfg / "config.d"
+    link.symlink_to(good)
+    original = Gateway.open_config_dir
+
+    def swapping(self: Gateway, path: str, *args: Any, **kwargs: Any) -> Any:
+        handle = original(self, path, *args, **kwargs)
+        if path == "config.d":
+            link.unlink()
+            link.symlink_to(evil)
+        return handle
+
+    monkeypatch.setattr(Gateway, "open_config_dir", swapping)
+    assert env.data() == {"enabled": True, "lock_wait": "4s"}
+    evil.chmod(0o700)
 
 
 def test_config_d_that_is_a_file_is_unsafe(env: Env) -> None:
