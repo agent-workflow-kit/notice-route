@@ -356,7 +356,7 @@ def run_flush(
             hook_records.append((destination, "sync", "gave_up"))
             gave_up.append(word)
         for pending, attempt in attempts:
-            if attempt.ran:  # a row a signal kept from starting is left as it was (C-64)
+            if attempt.ran:  # a row a signal kept from starting is left as it was (C-66)
                 destination = pending.row.destination
                 hook_records.append((destination, "sync", attempt.word or "ok"))
                 if attempt.word is not None:
@@ -450,10 +450,10 @@ def _run_outbox(run: _Run, store: Store, hook_pool: ThreadPoolExecutor) -> _Plan
 def _outbox_attempt(run: _Run, row: outbox.Row, hook: Hook) -> _Attempt:
     """One attempt: claim the row, run the hook, then delete the row or schedule the next
     attempt. Once a signal was trapped nothing is started and the row is not touched, so a later
-    flush runs it (at least once, design C-64); a hook already running is like a call in progress
+    flush runs it (at least once, design C-66); a hook already running is like a call in progress
     and finishes within its timeout."""
     if run.trap.received is not None:
-        return _Attempt()  # a signal came first: the row is not touched (C-64)
+        return _Attempt()  # a signal came first: the row is not touched (C-66)
     token = run.gateway.new_token()
     lease = math.ceil(hook.timeout) + outbox.LEASE_GRACE_S
     try:

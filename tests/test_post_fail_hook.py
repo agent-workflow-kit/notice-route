@@ -330,7 +330,7 @@ def test_a_hook_that_raises_does_not_stop_the_later_detached_starts(
 def test_after_a_signal_no_sync_hook_is_started_and_its_row_stays_for_a_later_flush(
     rig: Rig, make_hook: MakeHook, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """At least once on the signal path (#92, design C-64): nothing is started, nothing is logged
+    """At least once on the signal path (#92, design C-66): nothing is started, nothing is logged
     and the row is left as it was; the next flush runs it once."""
     from notice_route import flush as flush_mod
 
@@ -421,7 +421,8 @@ def test_a_signal_while_hooks_run_lets_them_finish_and_leaves_the_unclaimed_rows
         patched.setattr(flush_mod, "_outbox_attempt", attempt)
         patched.setattr(flush_mod, "run_hook", run_hook)
         code, _, _ = rig.run("flush", "--json")
-    assert code in (0, 128 + signal.SIGTERM)  # a call had started: the result, else 128+N
+    # racy by design: 0 if a destination call began before the signal (hooks are not calls)
+    assert code in (0, 128 + signal.SIGTERM)
     ran = [h for h in hooks if len(h.runs()) == 1]
     assert len(ran) == 4  # the running hooks finished
     assert rig.query("SELECT attempts, claimed_by FROM hook_outbox") == [(0, None)]
